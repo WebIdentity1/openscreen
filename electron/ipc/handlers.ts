@@ -5,7 +5,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import type { DesktopCapturerSource } from "electron";
+import type { DesktopCapturerSource, Rectangle } from "electron";
 import {
 	app,
 	BrowserWindow,
@@ -16,7 +16,10 @@ import {
 	shell,
 	systemPreferences,
 } from "electron";
-import type { NativeMacRecordingRequest } from "../../src/lib/nativeMacRecording";
+import {
+	type NativeMacRecordingRequest,
+	remapNormalizedCoordinatesBetweenBounds,
+} from "../../src/lib/nativeMacRecording";
 import type { NativeWindowsRecordingRequest } from "../../src/lib/nativeWindowsRecording";
 import {
 	type CursorCaptureMode,
@@ -417,12 +420,16 @@ let nativeMacCaptureProcess: ChildProcessWithoutNullStreams | null = null;
 let nativeMacCaptureOutput = "";
 let nativeMacCaptureTargetPath: string | null = null;
 let nativeMacCaptureRecordingId: number | null = null;
+let requestedNativeMacAudioTrackCount = 0;
 let nativeMacCursorOffsetMs = 0;
 let nativeMacCursorCaptureMode: CursorCaptureMode = "editable-overlay";
 let nativeMacCursorRecordingStartMs = 0;
 let nativeMacPauseStartedAtMs: number | null = null;
 let nativeMacPauseRanges: Array<{ startMs: number; endMs: number }> = [];
 let nativeMacIsPaused = false;
+let nativeMacCursorSourceBounds: Rectangle | null = null;
+let nativeMacCaptureSourceBounds: Rectangle | null = null;
+let nativeMacShouldRemapCursorToCaptureBounds = false;
 
 function normalizeCursorSample(sample: unknown): CursorRecordingSample | null {
 	if (!sample || typeof sample !== "object") {
@@ -781,15 +788,16 @@ async function resolveDirectShowWebcamClsid(deviceName?: string) {
 	return best.clsid;
 }
 
-async function startCursorRecording(recordingId?: number) {
+async function startCursorRecording(recordingId?: number, sourceBounds?: Rectangle | null) {
 	if (cursorRecordingSession) {
 		pendingCursorRecordingData = await cursorRecordingSession.stop();
 		cursorRecordingSession = null;
 	}
 
 	pendingCursorRecordingData = null;
+	const getDisplayBounds = sourceBounds ? () => sourceBounds : getSelectedSourceBounds;
 	cursorRecordingSession = createCursorRecordingSession({
-		getDisplayBounds: getSelectedSourceBounds,
+		getDisplayBounds,
 		maxSamples: MAX_CURSOR_SAMPLES,
 		platform: process.platform,
 		sampleIntervalMs: CURSOR_SAMPLE_INTERVAL_MS,
@@ -842,6 +850,36 @@ function shiftPendingCursorTelemetry(offsetMs: number) {
 				timeMs: Math.max(0, sample.timeMs - offsetMs),
 			}))
 			.sort((a, b) => a.timeMs - b.timeMs),
+	};
+}
+
+function remapPendingCursorTelemetryBounds(
+	fromBounds?: Rectangle | null,
+	toBounds?: Rectangle | null,
+) {
+	if (!pendingCursorRecordingData) {
+		return;
+	}
+
+	pendingCursorRecordingData = {
+		...pendingCursorRecordingData,
+		samples: pendingCursorRecordingData.samples.map((sample) => {
+			const remapped = remapNormalizedCoordinatesBetweenBounds(
+				sample.cx,
+				sample.cy,
+				fromBounds,
+				toBounds,
+			);
+			if (!remapped) {
+				return sample;
+			}
+
+			return {
+				...sample,
+				cx: remapped.cx,
+				cy: remapped.cy,
+			};
+		}),
 	};
 }
 
@@ -1075,8 +1113,39 @@ function attachNativeMacCaptureOutputDrain(proc: ChildProcessWithoutNullStreams)
 	proc.once("error", cleanup);
 }
 
+type NativeMacCaptureStartInfo = {
+	width?: number;
+	height?: number;
+	sourceBounds?: Rectangle;
+};
+
+function parseFiniteNumber(value: unknown) {
+	return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+function parseNativeMacCaptureStartInfo(event: Record<string, unknown>): NativeMacCaptureStartInfo {
+	const sourceBoundsValue = event.sourceBounds;
+	const sourceBounds =
+		sourceBoundsValue && typeof sourceBoundsValue === "object"
+			? (sourceBoundsValue as Record<string, unknown>)
+			: null;
+	const x = parseFiniteNumber(sourceBounds?.x);
+	const y = parseFiniteNumber(sourceBounds?.y);
+	const width = parseFiniteNumber(sourceBounds?.width);
+	const height = parseFiniteNumber(sourceBounds?.height);
+
+	return {
+		width: parseFiniteNumber(event.width) ?? undefined,
+		height: parseFiniteNumber(event.height) ?? undefined,
+		sourceBounds:
+			x !== null && y !== null && width !== null && height !== null && width > 0 && height > 0
+				? { x, y, width, height }
+				: undefined,
+	};
+}
+
 function waitForNativeMacCaptureStart(proc: ChildProcessWithoutNullStreams) {
-	return new Promise<void>((resolve, reject) => {
+	return new Promise<NativeMacCaptureStartInfo>((resolve, reject) => {
 		const timer = setTimeout(() => {
 			cleanup();
 			reject(new Error("Timed out waiting for native macOS capture to start"));
@@ -1085,7 +1154,7 @@ function waitForNativeMacCaptureStart(proc: ChildProcessWithoutNullStreams) {
 		const inspect = (event: Record<string, unknown>) => {
 			if (event.event === "recording-started") {
 				cleanup();
-				resolve();
+				resolve(parseNativeMacCaptureStartInfo(event));
 				return;
 			}
 			if (event.event === "error") {
@@ -1137,6 +1206,15 @@ function waitForNativeMacCaptureStop(proc: ChildProcessWithoutNullStreams) {
 
 		const inspect = (event: Record<string, unknown>) => {
 			if (event.event === "recording-stopped") {
+				const audioTrackCount =
+					typeof event.audioTrackCount === "number" && Number.isFinite(event.audioTrackCount)
+						? event.audioTrackCount
+						: null;
+				if (requestedNativeMacAudioTrackCount > 0 && audioTrackCount === 0) {
+					cleanup();
+					reject(new Error("Native macOS capture produced no audio tracks."));
+					return;
+				}
 				cleanup();
 				resolve(String(event.screenPath ?? nativeMacCaptureTargetPath ?? ""));
 				return;
@@ -1810,17 +1888,24 @@ export function registerIpcHandlers(
 			nativeMacCaptureOutput = "";
 			nativeMacCaptureTargetPath = outputPath;
 			nativeMacCaptureRecordingId = recordingId;
+			requestedNativeMacAudioTrackCount =
+				config.audio.system.enabled || config.audio.microphone.enabled ? 1 : 0;
 			nativeMacCursorOffsetMs = 0;
 			nativeMacCursorCaptureMode = cursorCaptureMode;
 			nativeMacCursorRecordingStartMs = 0;
 			nativeMacPauseStartedAtMs = null;
 			nativeMacPauseRanges = [];
 			nativeMacIsPaused = false;
+			nativeMacCursorSourceBounds = null;
+			nativeMacCaptureSourceBounds = null;
+			nativeMacShouldRemapCursorToCaptureBounds = false;
 
 			const cursorStartTimeMs = Date.now();
 			if (cursorCaptureMode === "editable-overlay") {
 				nativeMacCursorRecordingStartMs = cursorStartTimeMs;
-				await startCursorRecording(cursorStartTimeMs);
+				nativeMacCursorSourceBounds = bounds;
+				nativeMacShouldRemapCursorToCaptureBounds = request.source.type === "window";
+				await startCursorRecording(cursorStartTimeMs, bounds);
 			} else {
 				pendingCursorRecordingData = null;
 			}
@@ -1832,7 +1917,8 @@ export function registerIpcHandlers(
 			nativeMacCaptureProcess = proc;
 			attachNativeMacCaptureOutputDrain(proc);
 
-			await waitForNativeMacCaptureStart(proc);
+			const captureStartInfo = await waitForNativeMacCaptureStart(proc);
+			nativeMacCaptureSourceBounds = captureStartInfo.sourceBounds ?? null;
 			const captureStartedAtMs = Date.now();
 			nativeMacCursorOffsetMs =
 				cursorCaptureMode === "editable-overlay"
@@ -1856,12 +1942,16 @@ export function registerIpcHandlers(
 			nativeMacCaptureProcess = null;
 			nativeMacCaptureTargetPath = null;
 			nativeMacCaptureRecordingId = null;
+			requestedNativeMacAudioTrackCount = 0;
 			nativeMacCursorOffsetMs = 0;
 			nativeMacCursorCaptureMode = "editable-overlay";
 			nativeMacCursorRecordingStartMs = 0;
 			nativeMacPauseStartedAtMs = null;
 			nativeMacPauseRanges = [];
 			nativeMacIsPaused = false;
+			nativeMacCursorSourceBounds = null;
+			nativeMacCaptureSourceBounds = null;
+			nativeMacShouldRemapCursorToCaptureBounds = false;
 			await stopCursorRecording();
 			return { success: false, error: error instanceof Error ? error.message : String(error) };
 		}
@@ -2092,6 +2182,12 @@ export function registerIpcHandlers(
 			}
 
 			if (cursorCaptureMode === "editable-overlay") {
+				if (nativeMacShouldRemapCursorToCaptureBounds) {
+					remapPendingCursorTelemetryBounds(
+						nativeMacCursorSourceBounds,
+						nativeMacCaptureSourceBounds,
+					);
+				}
 				compactPendingCursorTelemetryPauseRanges(nativeMacPauseRanges);
 				shiftPendingCursorTelemetry(nativeMacCursorOffsetMs);
 				await writePendingCursorTelemetry(screenVideoPath);
@@ -2125,12 +2221,16 @@ export function registerIpcHandlers(
 			nativeMacCaptureProcess = null;
 			nativeMacCaptureTargetPath = null;
 			nativeMacCaptureRecordingId = null;
+			requestedNativeMacAudioTrackCount = 0;
 			nativeMacCursorOffsetMs = 0;
 			nativeMacCursorCaptureMode = "editable-overlay";
 			nativeMacCursorRecordingStartMs = 0;
 			nativeMacPauseStartedAtMs = null;
 			nativeMacPauseRanges = [];
 			nativeMacIsPaused = false;
+			nativeMacCursorSourceBounds = null;
+			nativeMacCaptureSourceBounds = null;
+			nativeMacShouldRemapCursorToCaptureBounds = false;
 			const source = selectedSource || { name: "Screen" };
 			if (onRecordingStateChange) {
 				onRecordingStateChange(false, source.name);

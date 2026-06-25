@@ -56,6 +56,9 @@ export type NativeMacHelperReadyEvent = {
 export type NativeMacHelperRecordingStartedEvent = {
 	event: "recording-started";
 	timestampMs: number;
+	width?: number;
+	height?: number;
+	sourceBounds?: Rectangle;
 };
 
 export type NativeMacHelperRecordingStoppedEvent = {
@@ -114,4 +117,45 @@ export function parseMacDisplayIdFromSourceId(sourceId?: string | null) {
 	}
 
 	return Number(displayIdPart);
+}
+
+function hasUsableBounds(bounds?: Rectangle | null): bounds is Rectangle {
+	return (
+		!!bounds &&
+		Number.isFinite(bounds.x) &&
+		Number.isFinite(bounds.y) &&
+		Number.isFinite(bounds.width) &&
+		Number.isFinite(bounds.height) &&
+		bounds.width > 0 &&
+		bounds.height > 0
+	);
+}
+
+function clampNormalizedCoordinate(value: number) {
+	if (!Number.isFinite(value)) {
+		return 0;
+	}
+
+	return Math.max(0, Math.min(1, value));
+}
+
+export function remapNormalizedCoordinatesBetweenBounds(
+	cx: number,
+	cy: number,
+	fromBounds?: Rectangle | null,
+	toBounds?: Rectangle | null,
+) {
+	if (!hasUsableBounds(fromBounds) || !hasUsableBounds(toBounds)) {
+		return null;
+	}
+
+	const sourceBounds = fromBounds;
+	const targetBounds = toBounds;
+	const screenX = sourceBounds.x + clampNormalizedCoordinate(cx) * sourceBounds.width;
+	const screenY = sourceBounds.y + clampNormalizedCoordinate(cy) * sourceBounds.height;
+
+	return {
+		cx: clampNormalizedCoordinate((screenX - targetBounds.x) / targetBounds.width),
+		cy: clampNormalizedCoordinate((screenY - targetBounds.y) / targetBounds.height),
+	};
 }
